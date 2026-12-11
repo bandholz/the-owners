@@ -99,6 +99,8 @@ export interface VerifiedSession {
   row: SessionRow;
   csrfToken: string;
   rotated?: IssuedSession;
+  /** expires_at from before a rotation grace-window shrink, if this call rotated. */
+  previousExpiresAt?: string;
 }
 
 export async function getSession(
@@ -148,6 +150,7 @@ export async function getSession(
       now,
       maxExpiresAt: new Date(maxExpiresMs),
     });
+    const previousExpiresAt = row.expires_at;
     const graceEnd = new Date(
       Math.min(expiresMs, nowMs + SESSION_ROTATION_GRACE_MS),
     ).toISOString();
@@ -155,7 +158,7 @@ export async function getSession(
       .prepare("UPDATE sessions SET expires_at = ? WHERE id = ?")
       .bind(graceEnd, row.id)
       .run();
-    return { row, csrfToken, rotated };
+    return { row, csrfToken, rotated, previousExpiresAt };
   }
 
   // Sliding idle refresh (never extending past max_expires_at).

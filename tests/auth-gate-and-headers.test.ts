@@ -2,9 +2,30 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
 import type { Env, Role, UserRow } from "../src/types";
-import type { SessionRow } from "../src/db/sessions";
+import {
+  deriveCsrfToken,
+  hashSessionToken,
+  type SessionRow,
+} from "../src/db/sessions";
 
 const BASE = "https://owners.sovrnty.com";
+const SESSION_SECRET = "session-secret";
+
+async function issuedSession(rawToken: string, userId: string, salt: string) {
+  const id = await hashSessionToken(rawToken, SESSION_SECRET);
+  const now = Date.now();
+  const session: SessionRow = {
+    id,
+    user_id: userId,
+    csrf_secret: salt,
+    created_at: new Date(now).toISOString(),
+    expires_at: new Date(now + 36 * 60 * 60 * 1000).toISOString(),
+    max_expires_at: new Date(now + 6 * 24 * 60 * 60 * 1000).toISOString(),
+  };
+  const csrf = await deriveCsrfToken(id, salt, SESSION_SECRET);
+  const cookie = `__Host-ots_session=${encodeURIComponent(rawToken)}`;
+  return { session, csrf, cookie };
+}
 
 function makeUser(role: Role = "host"): UserRow {
   return {
@@ -67,7 +88,7 @@ function makeEnv(opts?: {
     GOOGLE_CLIENT_ID: "cid.apps.googleusercontent.com",
     GOOGLE_CLIENT_SECRET: "secret",
     TOKEN_ENCRYPTION_KEY: "00".repeat(32),
-    SESSION_SECRET: "session-secret",
+    SESSION_SECRET,
     APP_BASE_URL: BASE,
   };
 }
@@ -113,24 +134,22 @@ describe("fail-closed sole-gate authentication", () => {
   });
 
   it("enforces admin role on /admin, /api/admin/*, and group mutations", async () => {
-    const session: SessionRow = {
-      id: "sess-host",
-      user_id: "user-host",
-      csrf_secret: "csrf-123",
-      created_at: "2026-11-01T00:00:00.000Z",
-      expires_at: "2099-01-01T00:00:00.000Z",
-    };
+    const { session, csrf, cookie } = await issuedSession(
+      "raw-host-session",
+      "user-host",
+      "csrf-salt-host",
+    );
     const env = makeEnv({ session, user: makeUser("host") });
 
     const adminPage = await worker.fetch(
-      new Request(`${BASE}/admin`, { headers: { cookie: "ots_session=sess-host" } }),
+      new Request(`${BASE}/admin`, { headers: { cookie } }),
       env,
     );
     expect(adminPage.status).toBe(403);
 
     const adminApi = await worker.fetch(
       new Request(`${BASE}/api/admin/users`, {
-        headers: { cookie: "ots_session=sess-host" },
+        headers: { cookie },
       }),
       env,
     );
@@ -140,8 +159,8 @@ describe("fail-closed sole-gate authentication", () => {
       new Request(`${BASE}/api/groups`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-host",
-          "x-csrf-token": "csrf-123",
+          cookie,
+          "x-csrf-token": csrf,
           "content-type": "application/json",
         },
         body: JSON.stringify({ name: "Hosts" }),
@@ -153,21 +172,18 @@ describe("fail-closed sole-gate authentication", () => {
 });
 
 describe("logout CSRF and origin defense-in-depth", () => {
-  const session: SessionRow = {
-    id: "sess-1",
-    user_id: "user-host",
-    csrf_secret: "csrf-secret-xyz",
-    created_at: "2026-11-01T00:00:00.000Z",
-    expires_at: "2099-01-01T00:00:00.000Z",
-  };
-
   it("rejects GET /auth/logout with 405", async () => {
+    const { session, cookie } = await issuedSession(
+      "raw-logout-session",
+      "user-host",
+      "csrf-salt-logout",
+    );
     const deleted: string[] = [];
     const env = makeEnv({ session, user: makeUser("host"), deletedSessions: deleted });
     const res = await worker.fetch(
       new Request(`${BASE}/auth/logout`, {
         method: "GET",
-        headers: { cookie: "ots_session=sess-1" },
+        headers: { cookie },
       }),
       env,
     );
@@ -177,13 +193,18 @@ describe("logout CSRF and origin defense-in-depth", () => {
   });
 
   it("requires valid CSRF on POST /auth/logout and deletes session when valid", async () => {
+    const { session, csrf, cookie } = await issuedSession(
+      "raw-logout-session",
+      "user-host",
+      "csrf-salt-logout",
+    );
     const deleted: string[] = [];
     const env = makeEnv({ session, user: makeUser("host"), deletedSessions: deleted });
 
     const bad = await worker.fetch(
       new Request(`${BASE}/auth/logout`, {
         method: "POST",
-        headers: { cookie: "ots_session=sess-1" },
+        headers: { cookie },
       }),
       env,
     );
@@ -194,28 +215,34 @@ describe("logout CSRF and origin defense-in-depth", () => {
       new Request(`${BASE}/auth/logout`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-1",
+          cookie,
           "content-type": "application/x-www-form-urlencoded",
           origin: BASE,
         },
-        body: "csrf=csrf-secret-xyz",
+        body: `csrf=${encodeURIComponent(csrf)}`,
       }),
       env,
     );
     expect(ok.status).toBe(302);
-    expect(deleted).toEqual(["sess-1"]);
+    expect(deleted).toEqual([session.id]);
+    expect(ok.headers.get("set-cookie")).toContain("__Host-ots_session=");
     expect(ok.headers.get("set-cookie")).toContain("Secure");
     expect(ok.headers.get("set-cookie")).toContain("Max-Age=0");
   });
 
   it("blocks cross-origin and cross-site state-changing requests", async () => {
+    const { session, csrf, cookie } = await issuedSession(
+      "raw-origin-session",
+      "user-host",
+      "csrf-salt-origin",
+    );
     const env = makeEnv({ session, user: makeUser("host") });
     const badOrigin = await worker.fetch(
       new Request(`${BASE}/api/slots`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-1",
-          "x-csrf-token": "csrf-secret-xyz",
+          cookie,
+          "x-csrf-token": csrf,
           origin: "https://evil.example",
         },
         body: "{}",
@@ -228,8 +255,8 @@ describe("logout CSRF and origin defense-in-depth", () => {
       new Request(`${BASE}/api/slots`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-1",
-          "x-csrf-token": "csrf-secret-xyz",
+          cookie,
+          "x-csrf-token": csrf,
           "sec-fetch-site": "cross-site",
         },
         body: "{}",
@@ -242,13 +269,11 @@ describe("logout CSRF and origin defense-in-depth", () => {
 
 describe("security headers and wrangler config", () => {
   it("applies security headers and Cache-Control: no-store on HTML and JSON APIs", async () => {
-    const session: SessionRow = {
-      id: "sess-1",
-      user_id: "user-host",
-      csrf_secret: "csrf-1",
-      created_at: "2026-11-01T00:00:00.000Z",
-      expires_at: "2099-01-01T00:00:00.000Z",
-    };
+    const { session, cookie } = await issuedSession(
+      "raw-headers-session",
+      "user-host",
+      "csrf-salt-headers",
+    );
     const env = makeEnv({ session, user: makeUser("host") });
 
     const htmlRes = await worker.fetch(new Request(`${BASE}/`), env);
@@ -260,7 +285,7 @@ describe("security headers and wrangler config", () => {
     expect(htmlRes.headers.get("strict-transport-security")).toContain("max-age=31536000");
 
     const apiRes = await worker.fetch(
-      new Request(`${BASE}/api/me`, { headers: { cookie: "ots_session=sess-1" } }),
+      new Request(`${BASE}/api/me`, { headers: { cookie } }),
       env,
     );
     expect(apiRes.status).toBe(200);

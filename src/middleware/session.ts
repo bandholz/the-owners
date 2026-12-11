@@ -1,5 +1,5 @@
 import type { Env, UserRow } from "../types";
-import { getSession } from "../db/sessions";
+import { deleteSession, getSession } from "../db/sessions";
 import { getUserById } from "../db/users";
 import { timingSafeEqualAsync } from "../crypto/tokens";
 
@@ -93,6 +93,8 @@ export interface Authed {
   user: UserRow;
   /** Stored hash ID of the session that should continue (rotated row when rotated). */
   sessionId: string;
+  /** Hash ID of the session cookie presented on this request (pre-rotation). */
+  presentedSessionId: string;
   /**
    * CSRF token bound to the cookie presented on this request.
    * requireCsrf checks this value so an in-flight call still succeeds
@@ -109,32 +111,54 @@ export interface Authed {
   rotatedCookie?: string;
 }
 
-const pendingRotationCookies = new WeakMap<Request, string>();
-
-function rememberRotatedCookie(request: Request, cookie: string): void {
-  pendingRotationCookies.set(request, cookie);
+interface PendingRotation {
+  cookie: string;
+  oldId: string;
+  oldExpiresAt: string;
+  rotatedId: string;
 }
 
-/** Drop a rotated cookie that must not be sent (account deletion / sign-out). */
+const pendingRotations = new WeakMap<Request, PendingRotation>();
+
+function rememberRotatedCookie(request: Request, pending: PendingRotation): void {
+  pendingRotations.set(request, pending);
+}
+
+/** Drop a rotated cookie that must not be sent (account deletion already wiped rows). */
 export function discardPendingSessionCookie(request: Request): void {
-  pendingRotationCookies.delete(request);
+  pendingRotations.delete(request);
 }
 
-/** Attach a session cookie minted during requireUser, if this request rotated. */
-export function applyPendingSessionCookie(
+/**
+ * Session rotation has to travel with the CSRF token the browser will use next.
+ * Deliver the new cookie only when the response body carries clientCsrf
+ * (home and /api/me). Otherwise roll the rotation back so the presented
+ * session keeps its full lifetime and the existing CSRF token stays valid.
+ */
+export async function settleSessionRotation(
   request: Request,
+  db: D1Database,
   response: Response,
-): Response {
-  const cookie = pendingRotationCookies.get(request);
-  if (!cookie) return response;
-  pendingRotationCookies.delete(request);
-  const headers = new Headers(response.headers);
-  headers.append("set-cookie", cookie);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  deliver: boolean,
+): Promise<Response> {
+  const pending = pendingRotations.get(request);
+  if (!pending) return response;
+  pendingRotations.delete(request);
+  if (deliver) {
+    const headers = new Headers(response.headers);
+    headers.append("set-cookie", pending.cookie);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+  await deleteSession(db, pending.rotatedId);
+  await db
+    .prepare("UPDATE sessions SET expires_at = ? WHERE id = ?")
+    .bind(pending.oldExpiresAt, pending.oldId)
+    .run();
+  return response;
 }
 
 export function attachRotatedCookie(response: Response, authed: Authed): Response {
@@ -167,10 +191,18 @@ export async function requireUser(
         secure,
       )
     : undefined;
-  if (rotatedCookie) rememberRotatedCookie(request, rotatedCookie);
+  if (rotatedCookie && verified.rotated) {
+    rememberRotatedCookie(request, {
+      cookie: rotatedCookie,
+      oldId: verified.row.id,
+      oldExpiresAt: verified.previousExpiresAt ?? verified.row.expires_at,
+      rotatedId: verified.rotated.id,
+    });
+  }
   return {
     user,
     sessionId: verified.rotated ? verified.rotated.id : verified.row.id,
+    presentedSessionId: verified.row.id,
     csrfSecret: verified.csrfToken,
     clientCsrf: verified.rotated?.csrfToken ?? verified.csrfToken,
     rotatedCookie,

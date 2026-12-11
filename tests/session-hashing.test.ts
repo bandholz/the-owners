@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import worker from "../src/index";
 import {
   createSession,
   deleteSessionByRawToken,
@@ -10,6 +11,7 @@ import {
   SESSION_ROTATION_GRACE_MS,
   type SessionRow,
 } from "../src/db/sessions";
+import type { Env, UserRow } from "../src/types";
 import {
   clearAllSessionCookies,
   getSessionTokenFromCookies,
@@ -256,5 +258,102 @@ describe("backup SQL scrubber", () => {
     expect(scrubbed).toContain(`INSERT INTO "users"`);
     expect(scrubbed).not.toContain("hash1");
     expect(scrubbed).not.toContain("hash2");
+  });
+});
+
+describe("session rotation works with the auth gate and CSRF", () => {
+  it("sends a rotated cookie only on responses that also return the new CSRF token", async () => {
+    const { db, rows } = makeSessionDb();
+    const user: UserRow = {
+      id: "user-1",
+      email: "host@example.com",
+      email_normalized: "host@example.com",
+      name: "Host",
+      role: "host",
+      google_sub: "sub-1",
+      invited_by: null,
+      created_at: "2026-11-01T00:00:00.000Z",
+      updated_at: "2026-11-01T00:00:00.000Z",
+      last_login_at: null,
+      calendar_connected_at: null,
+      token_status: "none",
+    };
+    const originalFirst = db.prepare;
+    db.prepare = ((sql: string) => {
+      const stmt = originalFirst.call(db, sql);
+      if (!sql.includes("FROM users")) return stmt;
+      const wrapped = {
+        bind() {
+          return wrapped;
+        },
+        async first() {
+          return user;
+        },
+        async all() {
+          return { results: [user] };
+        },
+        async run() {
+          return { success: true };
+        },
+      };
+      return wrapped;
+    }) as D1Database["prepare"];
+
+    const t0 = new Date(Date.now() - SESSION_ROTATE_AFTER_MS - 60_000);
+    const issued = await createSession(db, user.id, SECRET, { now: t0 });
+    const originalExpires = rows.get(issued.id)!.expires_at;
+    const env: Env = {
+      DB: db,
+      APP_NAME: "Operators",
+      DEFAULT_TIMEZONE: "America/Chicago",
+      ENVIRONMENT: "staging",
+      ALLOW_PRODUCTION: "false",
+      GOOGLE_CLIENT_ID: "cid.apps.googleusercontent.com",
+      GOOGLE_CLIENT_SECRET: "client-secret",
+      TOKEN_ENCRYPTION_KEY: KEY1,
+      SESSION_SECRET: SECRET,
+      APP_BASE_URL: "https://owners.sovrnty.com",
+    };
+    const cookie = `__Host-ots_session=${encodeURIComponent(issued.rawToken)}`;
+
+    const post = await worker.fetch(
+      new Request("https://owners.sovrnty.com/api/slots", {
+        method: "POST",
+        headers: {
+          cookie,
+          "x-csrf-token": issued.csrfToken,
+          origin: "https://owners.sovrnty.com",
+          "content-type": "application/json",
+        },
+        body: "{}",
+      }),
+      env,
+    );
+    expect(post.status).toBe(400);
+    expect(post.headers.get("set-cookie") ?? "").not.toContain("__Host-ots_session=");
+    expect(rows.get(issued.id)?.expires_at).toBe(originalExpires);
+
+    const me = await worker.fetch(
+      new Request("https://owners.sovrnty.com/api/me", { headers: { cookie } }),
+      env,
+    );
+    expect(me.status).toBe(200);
+    const body = (await me.json()) as { csrf: string };
+    expect(body.csrf).not.toBe(issued.csrfToken);
+    const rotated = me.headers.get("set-cookie") ?? "";
+    expect(rotated).toContain("__Host-ots_session=");
+    const rotatedToken = decodeURIComponent(
+      rotated.split(";")[0]?.split("=").slice(1).join("=") ?? "",
+    );
+    expect(rotatedToken).not.toBe(issued.rawToken);
+
+    const again = await worker.fetch(
+      new Request("https://owners.sovrnty.com/api/me", {
+        headers: { cookie: `__Host-ots_session=${encodeURIComponent(rotatedToken)}` },
+      }),
+      env,
+    );
+    expect(again.status).toBe(200);
+    expect(((await again.json()) as { csrf: string }).csrf).toBe(body.csrf);
   });
 });

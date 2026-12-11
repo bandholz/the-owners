@@ -7,7 +7,12 @@ import {
   IDENTITY_SCOPES,
   newOAuthState,
 } from "./auth/google";
-import { createSession, deleteSession } from "./db/sessions";
+import {
+  createSession,
+  deleteSession,
+  deleteSessionsForUser,
+  getSession,
+} from "./db/sessions";
 import {
   getUserByEmail,
   getUserById,
@@ -40,25 +45,28 @@ import {
   mergeSelectedUserIds,
 } from "./slots/resolve";
 import {
-  clearSessionCookie,
+  applyPendingSessionCookie,
+  clearAllSessionCookies,
+  discardPendingSessionCookie,
   CSRF_HEADER,
+  getSessionTokenFromCookies,
+  isSecureRequest,
   jsonError,
   jsonOk,
   parseCookies,
   requireCsrf,
   requireSameOrigin,
   requireUser,
-  SESSION_COOKIE,
   sessionCookieHeader,
 } from "./middleware/session";
 import { applySecurityHeaders } from "./middleware/headers";
-import { timingSafeEqual } from "./crypto/tokens";
+import { timingSafeEqualAsync } from "./crypto/tokens";
 import { escapeHtml, homePage, htmlPage } from "./ui/pages";
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
-      const res = await handle(request, env);
+      const res = applyPendingSessionCookie(request, await handle(request, env));
       return applySecurityHeaders(res, request, env);
     } catch (err) {
       console.error("unhandled", err instanceof Error ? err.message : err);
@@ -94,8 +102,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (path === "/" && request.method === "GET") {
+    const secure = isSecureRequest(request, env);
     const cookies = parseCookies(request.headers.get("cookie"));
-    const sid = cookies[SESSION_COOKIE];
+    const sid = getSessionTokenFromCookies(cookies, secure);
     if (!sid) return homePage({ appName: env.APP_NAME, signedIn: false });
     const authed = await requireUser(request, env);
     if (authed instanceof Response) {
@@ -108,7 +117,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       role: authed.user.role,
       calendarOk: authed.user.token_status === "ok",
       isGuest: authed.user.role === "guest",
-      csrf: authed.csrfSecret,
+      csrf: authed.clientCsrf,
     });
   }
 
@@ -156,21 +165,21 @@ async function handle(request: Request, env: Env): Promise<Response> {
       );
     }
     await markLogin(env.DB, user.id, info.sub, info.name ?? null);
-    const session = await createSession(env.DB, user.id);
+    const session = await createSession(env.DB, user.id, env.SESSION_SECRET);
     await writeAudit(env, {
       actorUserId: user.id,
       action: "sign_in",
       targetEmail: email,
     });
-    const secure = url.protocol === "https:" || env.ENVIRONMENT !== "local";
+    const secure = isSecureRequest(request, env);
     const headers = new Headers({ location: "/" });
     headers.append(
       "set-cookie",
-      sessionCookieHeader(session.id, session.expires_at, secure),
+      sessionCookieHeader(session.rawToken, session.expires_at, secure),
     );
     headers.append(
       "set-cookie",
-      "ots_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
+      `ots_oauth_state=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`,
     );
     return new Response(null, { status: 302, headers });
   }
@@ -187,17 +196,29 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
     const originErr = requireSameOrigin(request, env);
     if (originErr) return originErr;
-    const authed = await requireUser(request, env);
-    if (!(authed instanceof Response)) {
-      const token = await readLogoutCsrf(request);
-      if (!timingSafeEqual(token, authed.csrfSecret)) {
-        return jsonError(403, "csrf");
+    const secure = isSecureRequest(request, env);
+    const cookies = parseCookies(request.headers.get("cookie"));
+    const rawToken = getSessionTokenFromCookies(cookies, secure);
+    if (rawToken) {
+      const verified = await getSession(env.DB, rawToken, env.SESSION_SECRET);
+      if (verified) {
+        const token = await readLogoutCsrf(request);
+        const presentedOk = await timingSafeEqualAsync(token, verified.csrfToken);
+        const rotatedOk = verified.rotated
+          ? await timingSafeEqualAsync(token, verified.rotated.csrfToken)
+          : false;
+        if (!presentedOk && !rotatedOk) {
+          if (verified.rotated) await deleteSession(env.DB, verified.rotated.id);
+          return jsonError(403, "csrf");
+        }
+        await deleteSession(env.DB, verified.row.id);
+        if (verified.rotated) await deleteSession(env.DB, verified.rotated.id);
       }
-      await deleteSession(env.DB, authed.sessionId);
     }
-    const secure = url.protocol === "https:" || env.ENVIRONMENT !== "local";
     const headers = new Headers({ location: "/" });
-    headers.append("set-cookie", clearSessionCookie(secure));
+    for (const c of clearAllSessionCookies(secure)) {
+      headers.append("set-cookie", c);
+    }
     return new Response(null, { status: 302, headers });
   }
 
@@ -207,7 +228,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
   const originErr = requireSameOrigin(request, env);
   if (originErr) return originErr;
-  const csrfErr = requireCsrf(request, authed.csrfSecret);
+  const csrfErr = await requireCsrf(request, authed.csrfSecret);
   if (csrfErr) return csrfErr;
 
   const admin = await handleAdmin(request, env, path);
@@ -299,6 +320,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       env.DB,
       authed.user.id,
       env.TOKEN_ENCRYPTION_KEY,
+      env.TOKEN_ENCRYPTION_KEY_PREVIOUS,
     );
     if (!refresh) return jsonError(400, "missing token");
     const access = await refreshAccessToken(
@@ -363,15 +385,19 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (path === "/me/delete" && request.method === "POST") {
     await deleteRefreshToken(env.DB, authed.user.id);
     await deleteSession(env.DB, authed.sessionId);
+    await deleteSessionsForUser(env.DB, authed.user.id);
     await writeAudit(env, {
       actorUserId: authed.user.id,
       action: "calendar_disconnect",
       targetEmail: authed.user.email,
     });
     await removeUser(env.DB, authed.user.id);
-    const secure = url.protocol === "https:" || env.ENVIRONMENT !== "local";
+    discardPendingSessionCookie(request);
+    const secure = isSecureRequest(request, env);
     const headers = new Headers({ location: "/" });
-    headers.append("set-cookie", clearSessionCookie(secure));
+    for (const c of clearAllSessionCookies(secure)) {
+      headers.append("set-cookie", c);
+    }
     return new Response(null, { status: 302, headers });
   }
 
@@ -391,7 +417,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       token_status: authed.user.token_status,
       guest: authed.user.role === "guest",
       calendarRequired: authed.user.role !== "guest",
-      csrf: authed.csrfSecret,
+      csrf: authed.clientCsrf,
     });
   }
 
@@ -458,6 +484,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
         env.DB,
         u.id,
         env.TOKEN_ENCRYPTION_KEY,
+        env.TOKEN_ENCRYPTION_KEY_PREVIOUS,
       );
       if (!refresh) return jsonError(400, `missing token: ${u.email}`);
       const access = await refreshAccessToken(

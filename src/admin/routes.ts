@@ -65,7 +65,7 @@ export async function handleAdmin(
     if (adminErr) return adminErr;
     const originErr = requireSameOrigin(request, env);
     if (originErr) return originErr;
-    const csrfErr = requireCsrf(request, authed.csrfSecret);
+    const csrfErr = await requireCsrf(request, authed.csrfSecret);
     if (csrfErr) return csrfErr;
 
     if (path === "/api/groups" && request.method === "POST") {
@@ -148,7 +148,7 @@ export async function handleAdmin(
   if (request.method !== "GET" && request.method !== "HEAD") {
     const originErr = requireSameOrigin(request, env);
     if (originErr) return originErr;
-    const csrfErr = requireCsrf(request, authed.csrfSecret);
+    const csrfErr = await requireCsrf(request, authed.csrfSecret);
     if (csrfErr) return csrfErr;
   }
 

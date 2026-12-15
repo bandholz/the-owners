@@ -25,6 +25,7 @@ import {
   deleteRefreshToken,
   loadRefreshToken,
   loadTokenScopes,
+  markTokenExpired,
   storeRefreshToken,
 } from "./db/tokens";
 import {
@@ -36,7 +37,11 @@ import { handleAdmin } from "./admin/routes";
 import { findSharedSlots } from "./freebusy/intersect";
 import { buildAvailabilityGrid, includedDayKeys } from "./freebusy/heatmap";
 import { getHeatmapSettings } from "./db/heatmap-settings";
-import { queryFreeBusy, refreshAccessToken } from "./calendar/freebusy-client";
+import {
+  GoogleTokenExpiredError,
+  queryFreeBusy,
+  refreshAccessToken,
+} from "./calendar/freebusy-client";
 import {
   clipRangeToShare,
   normalizeShareWindow,
@@ -88,11 +93,18 @@ async function loadUserBusy(
       shareFrom: string | null;
       shareUntil: string | null;
       unshared?: boolean;
+      expired?: boolean;
     }
   | Response
 > {
   if (options?.unsharedIfDisconnected && user.token_status !== "ok") {
-    return { busy: [], shareFrom: null, shareUntil: null, unshared: true };
+    return {
+      busy: [],
+      shareFrom: null,
+      shareUntil: null,
+      unshared: true,
+      expired: user.token_status === "expired" || user.token_status === "revoked",
+    };
   }
   const window = normalizeShareWindow(user.share_window);
   const bounds = shareBounds(window, now);
@@ -114,20 +126,59 @@ async function loadUserBusy(
     }
     return jsonError(400, `missing token: ${user.email}`);
   }
-  const access = await refreshAccessToken(
-    env.GOOGLE_CLIENT_ID,
-    env.GOOGLE_CLIENT_SECRET,
-    refresh,
-  );
+  let access: string;
+  try {
+    access = await refreshAccessToken(
+      env.GOOGLE_CLIENT_ID,
+      env.GOOGLE_CLIENT_SECRET,
+      refresh,
+    );
+  } catch (err) {
+    if (err instanceof GoogleTokenExpiredError) {
+      console.error("google refresh token rejected", {
+        userId: user.id,
+        status: err.status,
+        googleError: err.googleError,
+      });
+      await markTokenExpired(env.DB, user.id);
+      if (options?.unsharedIfDisconnected) {
+        return { busy: [], shareFrom: null, shareUntil: null, unshared: true, expired: true };
+      }
+      return jsonError(
+        400,
+        `Google Calendar access expired for ${user.email}. They need to reconnect Google Calendar.`,
+      );
+    }
+    console.error("google refresh failed", {
+      userId: user.id,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (options?.unsharedIfDisconnected) {
+      return { busy: [], shareFrom: null, shareUntil: null, unshared: true };
+    }
+    throw err;
+  }
   const cals = await getSelectedCalendars(env.DB, user.id);
   const ids = cals.map((c) => c.calendar_id);
   if (!ids.length) ids.push("primary");
-  const visible = await queryFreeBusy({
-    timeMin: clip.start.toISOString(),
-    timeMax: clip.end.toISOString(),
-    calendarIds: ids,
-    accessToken: access,
-  });
+  let visible: BusyInterval[];
+  try {
+    visible = await queryFreeBusy({
+      timeMin: clip.start.toISOString(),
+      timeMax: clip.end.toISOString(),
+      calendarIds: ids,
+      accessToken: access,
+    });
+  } catch (err) {
+    console.error("google freeBusy failed", {
+      userId: user.id,
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (options?.unsharedIfDisconnected) {
+      return { busy: [], shareFrom: null, shareUntil: null, unshared: true };
+    }
+    throw err;
+  }
   return { busy: [...visible, ...hidden], shareFrom, shareUntil };
 }
 
@@ -402,6 +453,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
         "calendar list failed",
         err instanceof Error ? err.name : "error",
       );
+      if (err instanceof GoogleTokenExpiredError) {
+        await markTokenExpired(env.DB, authed.user.id);
+      }
       return jsonOk({
         available: [] as CalendarListEntry[],
         selected,
@@ -711,6 +765,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const windowEndMinutes = settings.windowEndMinutes;
 
     const busyByPerson: BusyInterval[][] = [];
+    const needsReconnect: Array<{ id: string; name: string | null; email: string }> = [];
     const shareByPerson: Array<{
       shareFrom: string | null;
       shareUntil: string | null;
@@ -721,6 +776,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
         unsharedIfDisconnected: true,
       });
       if (loaded instanceof Response) return loaded;
+      if (loaded.expired) needsReconnect.push({ id: u.id, name: u.name, email: u.email });
       busyByPerson.push(loaded.busy);
       shareByPerson.push({
         shareFrom: loaded.shareFrom,
@@ -773,6 +829,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
         name: u.name,
         email: u.email,
       })),
+      needsReconnect,
       days: grid.days,
       rows: grid.rows,
       cells: grid.cells.map((cell) => ({
@@ -857,11 +914,23 @@ async function handle(request: Request, env: Env): Promise<Response> {
     if (!refresh) {
       return jsonError(400, "Connect Google Calendar before creating an event.");
     }
-    const access = await refreshAccessToken(
-      env.GOOGLE_CLIENT_ID,
-      env.GOOGLE_CLIENT_SECRET,
-      refresh,
-    );
+    let access: string;
+    try {
+      access = await refreshAccessToken(
+        env.GOOGLE_CLIENT_ID,
+        env.GOOGLE_CLIENT_SECRET,
+        refresh,
+      );
+    } catch (err) {
+      if (err instanceof GoogleTokenExpiredError) {
+        await markTokenExpired(env.DB, authed.user.id);
+        return jsonError(
+          400,
+          "Your Google Calendar access expired. Reconnect Google Calendar, then try again.",
+        );
+      }
+      throw err;
+    }
 
     const created: Array<{ id: string; htmlLink: string | null; start: string; end: string }> = [];
     try {

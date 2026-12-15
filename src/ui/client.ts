@@ -1284,6 +1284,17 @@ function initHeat() {
       if (signal.aborted) return;
       if (!res.ok) throw new Error(data.error || "Could not load availability");
       renderGrid(data);
+      const stale = Array.isArray(data.needsReconnect) ? data.needsReconnect : [];
+      if (stale.length) {
+        const who = stale.map((p) => p.name || p.email).join(", ");
+        setBanner(
+          msg,
+          "warn",
+          "Not shared because Google Calendar access expired: " + who +
+            ". " + (stale.length === 1 ? "They need" : "Each needs") +
+            " to sign in and reconnect Google Calendar.",
+        );
+      }
     }))).catch((err) => {
       if (err && err.name === "AbortError") return;
       if (signal.aborted) return;

@@ -2,6 +2,22 @@ import type { BusyInterval } from "../types";
 
 const FREEBUSY_URL = "https://www.googleapis.com/calendar/v3/freeBusy";
 
+/**
+ * Google refused the stored refresh token (invalid_grant / 401). The token is
+ * dead: expired (Testing-mode consent screens expire refresh tokens after
+ * 7 days), revoked by the user, or the password changed. The user must
+ * reconnect Google Calendar. Never carries the token itself.
+ */
+export class GoogleTokenExpiredError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly googleError: string,
+  ) {
+    super(`refresh token rejected: ${status} ${googleError}`);
+    this.name = "GoogleTokenExpiredError";
+  }
+}
+
 export interface FreeBusyQuery {
   timeMin: string; // RFC3339
   timeMax: string;
@@ -58,7 +74,19 @@ export async function refreshAccessToken(
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body,
   });
-  if (!res.ok) throw new Error(`refresh failed: ${res.status}`);
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let googleError = "";
+    try {
+      googleError = String((JSON.parse(text) as { error?: unknown }).error ?? "");
+    } catch {
+      googleError = "";
+    }
+    if (res.status === 401 || (res.status === 400 && googleError === "invalid_grant")) {
+      throw new GoogleTokenExpiredError(res.status, googleError || "unauthorized");
+    }
+    throw new Error(`refresh failed: ${res.status}${googleError ? " " + googleError : ""}`);
+  }
   const data = (await res.json()) as { access_token: string };
   return data.access_token;
 }

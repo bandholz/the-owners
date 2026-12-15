@@ -96,3 +96,19 @@ export async function deleteRefreshToken(
     .bind(userId)
     .run();
 }
+
+/**
+ * Google rejected this user's refresh token. Keep the row (reconnecting
+ * overwrites it) but flag the user so the UI asks them to reconnect and the
+ * heatmap stops calling Google for them.
+ */
+export async function markTokenExpired(
+  db: D1Database,
+  userId: string,
+): Promise<void> {
+  const now = new Date().toISOString();
+  await db
+    .prepare(`UPDATE users SET token_status = 'expired', updated_at = ? WHERE id = ?`)
+    .bind(now, userId)
+    .run();
+}

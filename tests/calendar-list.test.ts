@@ -76,12 +76,14 @@ describe("listCalendars", () => {
 });
 
 describe("GET /api/calendars with a partial grant", () => {
+  const sessionNow = Date.now();
   const session: SessionRow = {
     id: "sess-1",
     user_id: "user-1",
     csrf_secret: "csrf-secret",
-    created_at: "2026-11-06T00:00:00.000Z",
-    expires_at: "2099-01-01T00:00:00.000Z",
+    created_at: new Date(sessionNow).toISOString(),
+    expires_at: new Date(sessionNow + 48 * 60 * 60 * 1000).toISOString(),
+    max_expires_at: new Date(sessionNow + 6 * 24 * 60 * 60 * 1000).toISOString(),
   };
   const connected: UserRow = {
     id: "user-1",
@@ -153,7 +155,7 @@ describe("GET /api/calendars with a partial grant", () => {
     expect(missingCalendarScopes(scopes.split(" "))).toContain(CALENDAR_LIST_SCOPE);
     const res = await worker.fetch(
       new Request("https://scheduler-staging.sovrnty.com/api/calendars", {
-        headers: { cookie: "ots_session=sess-1" },
+        headers: { cookie: "__Host-ots_session=sess-1" },
       }),
       env(scopes),
     );

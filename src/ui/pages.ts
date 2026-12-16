@@ -16,7 +16,7 @@ export interface ViewerSource {
   DEFAULT_TIMEZONE: string;
 }
 
-export function toViewer(env: ViewerSource, user: UserRow): Viewer {
+export function toViewer(env: ViewerSource, user: UserRow, csrf = ""): Viewer {
   return {
     appName: env.APP_NAME,
     email: user.email,
@@ -25,6 +25,7 @@ export function toViewer(env: ViewerSource, user: UserRow): Viewer {
     calendarOk: user.token_status === "ok",
     isGuest: user.role === "guest",
     timeZone: env.DEFAULT_TIMEZONE,
+    csrf,
   };
 }
 
@@ -55,6 +56,7 @@ export function homePage(opts: {
   calendarOk?: boolean;
   isGuest?: boolean;
   timeZone?: string;
+  csrf?: string;
 }): Response {
   if (!opts.signedIn) {
     return renderGate(
@@ -79,6 +81,7 @@ export function homePage(opts: {
     calendarOk: Boolean(opts.calendarOk),
     isGuest: Boolean(opts.isGuest),
     timeZone: opts.timeZone ?? "America/Chicago",
+    csrf: opts.csrf ?? "",
   };
   const name = greetingName(viewer.name);
   const hello = greetingFor(new Date(), viewer.timeZone);

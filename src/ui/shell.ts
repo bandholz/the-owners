@@ -9,6 +9,8 @@ export interface Viewer {
   calendarOk: boolean;
   isGuest: boolean;
   timeZone: string;
+  /** CSRF token for the session cookie this page leaves in the browser. */
+  csrf: string;
 }
 
 export type NavKey = "home" | "calendars" | "admin";
@@ -18,7 +20,8 @@ export function escapeHtml(s: string): string {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 const CSS = `
@@ -127,6 +130,14 @@ a { color: inherit; }
   font-size: 13.5px;
   font-weight: 600;
 }
+button.nav-link {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+.signout-form { margin: 0; }
 .nav-link:hover { background: var(--sidebar-elev); }
 .nav-link[aria-current="page"] {
   background: var(--sidebar-active);
@@ -1021,7 +1032,10 @@ function sidebar(viewer: Viewer, active: NavKey): string {
         <div class="who-email">${escapeHtml(viewer.email)}</div>
         <div class="who-role">${escapeHtml(roleLabel(viewer.role))}</div>
       </div>
-      ${navLink("/auth/logout", "nav-signout", "Sign out", ICONS.out, false)}
+      <form class="signout-form" method="post" action="/auth/logout">
+        <input type="hidden" name="csrf" value="${escapeHtml(viewer.csrf)}" />
+        <button type="submit" class="nav-link" id="nav-signout">${ICONS.out}<span>Sign out</span></button>
+      </form>
     </div>
   </aside>`;
 }

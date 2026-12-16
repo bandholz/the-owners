@@ -63,13 +63,16 @@ function stubDb(session: SessionRow | null, row: UserRow | null): D1Database {
   } as unknown as D1Database;
 }
 
+const sessionNow = Date.now();
 const session: SessionRow = {
   id: "sess-1",
   user_id: "user-1",
   csrf_secret: "csrf-secret",
-  created_at: "2026-11-06T00:00:00.000Z",
-  expires_at: "2099-01-01T00:00:00.000Z",
+  created_at: new Date(sessionNow).toISOString(),
+  expires_at: new Date(sessionNow + 48 * 60 * 60 * 1000).toISOString(),
+  max_expires_at: new Date(sessionNow + 6 * 24 * 60 * 60 * 1000).toISOString(),
 };
+const sessionCookie = "__Host-ots_session=sess-1";
 
 function authed(row: UserRow) {
   return env(stubDb(session, row));
@@ -78,7 +81,7 @@ function authed(row: UserRow) {
 async function html(path: string, row?: UserRow): Promise<string> {
   const res = await worker.fetch(
     new Request(`${BASE}${path}`, {
-      headers: row ? { cookie: "ots_session=sess-1" } : {},
+      headers: row ? { cookie: sessionCookie } : {},
     }),
     row ? authed(row) : env(),
   );
@@ -114,7 +117,9 @@ describe("staging screens", () => {
     expect(text).not.toContain('id="delete-account"');
     expect(text).toContain('id="nav-calendars"');
     expect(text).toContain('id="nav-signout"');
-    expect(text).toContain('href="/auth/logout"');
+    expect(text).toContain('action="/auth/logout"');
+    expect(text).toContain('method="post"');
+    expect(text).toContain('name="csrf"');
     expect(text).not.toContain('id="nav-admin"');
     expect(text).toContain("host@example.com");
     expect(text).toContain('<span class="dot dot-ok"></span>Connected');
@@ -233,14 +238,17 @@ describe("staging screens", () => {
   });
 
   it("sends the old available-times path to Home", async () => {
-    const res = await worker.fetch(new Request(`${BASE}/app`), env());
+    const res = await worker.fetch(
+      new Request(`${BASE}/app`, { headers: { cookie: sessionCookie } }),
+      authed(user()),
+    );
     expect(res.status).toBe(302);
     expect(res.headers.get("location")).toBe("/");
   });
 
   it("keeps admin navigation off the host chrome and renders admin tools for an admin", async () => {
     const denied = await worker.fetch(
-      new Request(`${BASE}/admin`, { headers: { cookie: "ots_session=sess-1" } }),
+      new Request(`${BASE}/admin`, { headers: { cookie: sessionCookie } }),
       authed(user()),
     );
     expect(denied.status).toBe(403);
@@ -284,7 +292,7 @@ describe("staging screens", () => {
   it("tells a guest that calendar connect is optional", async () => {
     const res = await worker.fetch(
       new Request(`${BASE}/auth/google/calendar/start`, {
-        headers: { cookie: "ots_session=sess-1" },
+        headers: { cookie: sessionCookie },
       }),
       authed(user({ role: "guest", token_status: "none" })),
     );
@@ -319,7 +327,7 @@ describe("staging screens", () => {
   it("returns default heatmap rules when nothing is saved", async () => {
     const res = await worker.fetch(
       new Request(`${BASE}/api/heatmap-settings`, {
-        headers: { cookie: "ots_session=sess-1" },
+        headers: { cookie: sessionCookie },
       }),
       authed(user()),
     );
@@ -338,7 +346,7 @@ describe("staging screens", () => {
       new Request(`${BASE}/api/availability`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-1",
+          cookie: sessionCookie,
           "content-type": "application/json",
         },
         body: "{}",
@@ -351,7 +359,7 @@ describe("staging screens", () => {
       new Request(`${BASE}/api/events`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-1",
+          cookie: sessionCookie,
           "content-type": "application/json",
         },
         body: "{}",
@@ -363,7 +371,7 @@ describe("staging screens", () => {
       new Request(`${BASE}/api/me/share-window`, {
         method: "POST",
         headers: {
-          cookie: "ots_session=sess-1",
+          cookie: sessionCookie,
           "content-type": "application/json",
         },
         body: JSON.stringify({ window: "week" }),

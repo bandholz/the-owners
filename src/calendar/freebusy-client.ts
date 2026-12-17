@@ -12,6 +12,26 @@ export class GoogleTokenRevokedError extends Error {
   }
 }
 
+/**
+ * Google refused the stored refresh token (invalid_grant / 401). The token is
+ * dead: expired (Testing-mode consent screens expire refresh tokens after
+ * 7 days), revoked by the user, or the password changed. The user must
+ * reconnect Google Calendar. Never carries the token itself.
+ *
+ * Subclass of GoogleTokenRevokedError so revocation checks still match, while
+ * the heatmap can mark the connection expired and ask for a reconnect.
+ */
+export class GoogleTokenExpiredError extends GoogleTokenRevokedError {
+  constructor(
+    public readonly status: number,
+    public readonly googleError: string,
+  ) {
+    super(status);
+    this.name = "GoogleTokenExpiredError";
+    this.message = `refresh token rejected: ${status} ${googleError}`;
+  }
+}
+
 export interface FreeBusyQuery {
   timeMin: string; // RFC3339
   timeMax: string;
@@ -74,13 +94,26 @@ export async function refreshAccessToken(
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   if (!res.ok) {
-    if (res.status === 400 || res.status === 401) {
-      const text = await res.text().catch(() => "");
-      if (res.status === 401 || text.includes("invalid_grant")) {
-        throw new GoogleTokenRevokedError(res.status);
-      }
+    const text = await res.text().catch(() => "");
+    let googleError = "";
+    try {
+      googleError = String((JSON.parse(text) as { error?: unknown }).error ?? "");
+    } catch {
+      googleError = "";
     }
-    throw new Error(`refresh failed: ${res.status}`);
+    const rejected =
+      res.status === 401 ||
+      googleError === "invalid_grant" ||
+      (res.status === 400 && text.includes("invalid_grant"));
+    if (rejected) {
+      throw new GoogleTokenExpiredError(
+        res.status,
+        googleError || "invalid_grant",
+      );
+    }
+    throw new Error(
+      `refresh failed: ${res.status}${googleError ? " " + googleError : ""}`,
+    );
   }
   const data = (await res.json()) as { access_token: string };
   return data.access_token;

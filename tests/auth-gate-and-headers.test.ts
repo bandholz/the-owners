@@ -281,7 +281,8 @@ describe("security headers and wrangler config", () => {
     expect(htmlRes.headers.get("x-content-type-options")).toBe("nosniff");
     expect(htmlRes.headers.get("x-frame-options")).toBe("DENY");
     expect(htmlRes.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
-    expect(htmlRes.headers.get("content-security-policy")).toContain("script-src 'none'");
+    expect(htmlRes.headers.get("content-security-policy")).toContain("script-src 'unsafe-inline'");
+    expect(htmlRes.headers.get("content-security-policy")).toContain("form-action 'self'");
     expect(htmlRes.headers.get("strict-transport-security")).toContain("max-age=31536000");
 
     const apiRes = await worker.fetch(

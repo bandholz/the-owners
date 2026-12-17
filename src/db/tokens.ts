@@ -80,6 +80,18 @@ export async function storeRefreshToken(
     .run();
 }
 
+export async function loadTokenScopes(
+  db: D1Database,
+  userId: string,
+): Promise<string[]> {
+  const row = await db
+    .prepare("SELECT scopes FROM oauth_tokens WHERE user_id = ?")
+    .bind(userId)
+    .first<{ scopes: string | null }>();
+  if (!row?.scopes) return [];
+  return row.scopes.split(/\s+/).filter(Boolean);
+}
+
 interface TokenRow {
   refresh_token_ciphertext: ArrayBuffer;
   refresh_token_iv: ArrayBuffer;
@@ -195,5 +207,21 @@ export async function deleteRefreshToken(
   await db
     .prepare("DELETE FROM calendars_selected WHERE user_id = ?")
     .bind(userId)
+    .run();
+}
+
+/**
+ * Google rejected this user's refresh token. Keep the row (reconnecting
+ * overwrites it) but flag the user so the UI asks them to reconnect and the
+ * heatmap stops calling Google for them.
+ */
+export async function markTokenExpired(
+  db: D1Database,
+  userId: string,
+): Promise<void> {
+  const now = new Date().toISOString();
+  await db
+    .prepare(`UPDATE users SET token_status = 'expired', updated_at = ? WHERE id = ?`)
+    .bind(now, userId)
     .run();
 }

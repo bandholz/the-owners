@@ -7,6 +7,15 @@ export interface CalendarListEntry {
   primary: boolean;
 }
 
+export class CalendarListError extends Error {
+  status: number;
+  constructor(status: number) {
+    super(`calendarList failed: ${status}`);
+    this.name = "CalendarListError";
+    this.status = status;
+  }
+}
+
 export async function listCalendars(
   accessToken: string,
   fetchImpl: typeof fetch = fetch,
@@ -15,7 +24,7 @@ export async function listCalendars(
     headers: { authorization: `Bearer ${accessToken}` },
     signal: AbortSignal.timeout(8000),
   });
-  if (!res.ok) throw new Error(`calendarList failed: ${res.status}`);
+  if (!res.ok) throw new CalendarListError(res.status);
   const data = (await res.json()) as {
     items?: Array<{ id?: string; summary?: string; primary?: boolean }>;
   };
